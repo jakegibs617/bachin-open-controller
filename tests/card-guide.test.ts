@@ -1,5 +1,5 @@
 import {
-  CARD_TEXT_MARGIN_MM, CardGuide, boundsOfPaths, cardRect, cardTextWidth, imageFrame, isInsideCard, loadCardGuide,
+  CARD_TEXT_MARGIN_MM, CardGuide, boundsOfPaths, cardRect, cardTextWidth, imageFrame, isInsideCard, linesUpWith, loadCardGuide,
   placeFrameOnCard, placeTextOnCard, saveCardGuide
 } from '../src/ui/cardGuide';
 import { LayerTransform, applyArtworkTransform } from '../src/ui/artworkPlan';
@@ -60,6 +60,19 @@ describe('card guide', () => {
   });
   test('notices artwork outside the card', () => {
     expect(isInsideCard(boundsOfPaths([box(0, 0, 10, 10)]), portrait4x6)).toBe(false);
+  });
+  test('lines up only with same-shaped artwork placed on the same card', () => {
+    const frame = imageFrame({ width: 400, height: 600 }, BED);
+    const wide = imageFrame({ width: 600, height: 400 }, BED);
+    const on4x6: CardGuide = { size: '4x6', orientation: 'portrait' };
+    const on5x7: CardGuide = { size: '5x7', orientation: 'portrait' };
+    const bounds = { minX: 90, maxX: 170, minY: 70, maxY: 200 };
+    const placed = { frame, card: '4x6 portrait', bounds };
+    expect(linesUpWith(placed, frame, on4x6, portrait4x6)).toBe(true);
+    expect(linesUpWith(placed, wide, on4x6, portrait4x6)).toBe(false);
+    expect(linesUpWith(placed, frame, on5x7, cardRect(on5x7, BED)!)).toBe(false);
+    expect(linesUpWith({ bounds }, frame, on4x6, portrait4x6)).toBe(true);
+    expect(linesUpWith({ bounds: { ...bounds, minX: 0 } }, frame, on4x6, portrait4x6)).toBe(false);
   });
   test('remembers the choice and ignores damaged settings', () => {
     let saved: string | null = null;

@@ -27,6 +27,7 @@ type GuideStorage = Pick<Storage, 'getItem' | 'setItem'>;
 const MM_PER_INCH = 25.4;
 const STORAGE_KEY = 'bachin-open-controller.card-guide';
 const EDGE_TOLERANCE_MM = 0.05;
+const FRAME_TOLERANCE_MM = 1.5; // trace sizes are rounded to whole pixels
 
 export const CARD_TEXT_MARGIN_MM = 9;
 export const CARDS: Readonly<Record<CardSize, { label: string; shortIn: number; longIn: number; color: string }>> = {
@@ -41,6 +42,26 @@ export function cardRect(guide: CardGuide, bed: Size): Rect | null {
   const width = w * MM_PER_INCH;
   const height = h * MM_PER_INCH;
   return { x: bed.width - width, y: bed.height - height, width, height };
+}
+
+export function cardKey(guide: CardGuide): string | undefined {
+  return guide.size ? `${guide.size} ${guide.orientation}` : undefined;
+}
+
+/** What is known about artwork already on the bed. frame and card are missing for opened plans. */
+export interface PlacedArtwork {
+  frame?: Rect;
+  card?: string;
+  bounds: BoundingBox;
+}
+
+/** True if a new image belongs with artwork already placed: same image shape, placed on the same card. */
+export function linesUpWith(placed: PlacedArtwork, frame: Rect, guide: CardGuide, card: Rect): boolean {
+  const sameShape = !placed.frame || (
+    Math.abs(placed.frame.width - frame.width) <= FRAME_TOLERANCE_MM
+    && Math.abs(placed.frame.height - frame.height) <= FRAME_TOLERANCE_MM
+  );
+  return sameShape && (placed.card ? placed.card === cardKey(guide) : isInsideCard(placed.bounds, card));
 }
 
 export function boundsOfPaths(paths: Path[]): BoundingBox {

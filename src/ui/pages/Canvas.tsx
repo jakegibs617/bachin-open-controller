@@ -46,9 +46,11 @@ import {
 } from '../../core/text';
 import {
   EMPTY_FONT_LIBRARY,
+  FontLibrary,
   LoadedFont,
   buildFontLibrary,
   chooseFont,
+  fontForText,
   matchPlacement,
   pathsToSvgDataUrl,
   rememberFont,
@@ -60,10 +62,12 @@ import {
   CardSize,
   Rect,
   boundsOfPaths,
+  cardKey,
   cardRect,
   cardTextWidth,
   imageFrame,
   isInsideCard,
+  linesUpWith,
   loadCardGuide,
   placeFrameOnCard,
   placeTextOnCard,
@@ -162,6 +166,9 @@ type ArtworkLayer = {
   visible: boolean;
   previewColor?: string;
   actionSpeeds: { travelSpeed: number; drawingSpeed: number; penSpeed: number };
+  /** Image area on the bed and the card it was placed on; used to line up later images. Not saved. */
+  frame?: Rect;
+  card?: string;
   /** Set on layers made with the text tool, so the text stays editable. */
   text?: TextSettings;
 };
@@ -460,7 +467,9 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   });
   const textSessionRef = React.useRef(textSession);
   const setTextSession = (session: TextSession) => { textSessionRef.current = session; _setTextSession(session); };
-  const [fontLibrary, setFontLibrary] = React.useState(EMPTY_FONT_LIBRARY);
+  const [fontLibrary, _setFontLibrary] = React.useState(EMPTY_FONT_LIBRARY);
+  const fontLibraryRef = React.useRef(EMPTY_FONT_LIBRARY);
+  const setFontLibrary = (library: FontLibrary) => { fontLibraryRef.current = library; _setFontLibrary(library); };
   const [textFont, _setTextFont] = React.useState<LoadedFont | null>(null);
   const textFontRef = React.useRef<LoadedFont | null>(null);
   const setTextFont = (font: LoadedFont | null) => { textFontRef.current = font; _setTextFont(font); };
@@ -633,6 +642,8 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         drawingSpeed: drawingSpeedRef.current,
         penSpeed: penSpeedRef.current
       },
+      frame: existingLayer?.frame,
+      card: existingLayer?.card,
       text: existingLayer?.text
     };
   };
@@ -834,6 +845,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   const reloadRasterArtwork = async (settings: RasterTraceSettings) => {
     if (artworkKind !== 'raster') return;
     const reloadId = ++rasterReloadSeq.current;
+    const targetId = activeLayerIdRef.current;
     setError(null);
     try {
       const file = await getReloadableRasterFile();
@@ -843,6 +855,15 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
       if (reloadId !== rasterReloadSeq.current) return;
       if (paths.length === 0) {
         throw new Error('No drawable paths were found.');
+      }
+
+      // Another layer was selected while tracing: update the image's own layer, not the selected one.
+      if (activeLayerIdRef.current !== targetId) {
+        setLayers((current) => current.map((layer) => (layer.id === targetId
+          ? { ...layer, rawPaths: paths, rasterSettings: settings, transform: matchPlacement(layer.rawPaths, paths, layer.transform) }
+          : layer)));
+        syncMachineJob();
+        return;
       }
 
       // New trace settings change the ink's center, so adjust the offset to keep the image where it was.
@@ -1527,7 +1548,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
 
   // New artwork joins the active layer's plan; with nothing loaded it starts a new plan.
   const createLayer = (
-    source: Pick<ArtworkLayer, 'name' | 'rawPaths' | 'artworkKind' | 'sourceMimeType' | 'sourceDataUrl' | 'text'>,
+    source: Pick<ArtworkLayer, 'name' | 'rawPaths' | 'artworkKind' | 'sourceMimeType' | 'sourceDataUrl' | 'text' | 'frame' | 'card'>,
     transform: ArtworkTransformState = { x: 0, y: 0, scale: 100, scaleY: 100, rotation: 0, flipX: false, flipY: false }
   ): ArtworkLayer => {
     const activePlanKey = activeLayerIdRef.current
@@ -1550,16 +1571,21 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   };
 
   const appendLayer = (layer: ArtworkLayer) => {
-    setLayers(activeLayerIdRef.current ? [...mergedLayers(), layer] : [layer]);
+    setLayers([...mergedLayers(), layer]);
     hydrateActiveLayer(layer);
   };
 
   // --- Text layers ---
 
   const drawText = (settings: TextSettings) => {
-    if (!textFontRef.current) throw new Error('Add a font to the fonts folder first.');
-    const rawPaths = layoutText(settings, textFontRef.current.font, canvas);
-    return { name: textLayerName(settings.content), rawPaths, sourceDataUrl: pathsToSvgDataUrl(rawPaths, canvas), text: settings };
+    const { fileName, font } = fontForText(fontLibraryRef.current, settings.fontFile, textFontRef.current);
+    const rawPaths = layoutText(settings, font, canvas);
+    return {
+      name: textLayerName(settings.content),
+      rawPaths,
+      sourceDataUrl: pathsToSvgDataUrl(rawPaths, canvas),
+      text: { ...settings, fontFile: fileName }
+    };
   };
 
   const startTextSession = (initial: TextSettings, layerId: string | null = null) => {
@@ -1589,7 +1615,6 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         transform: matchPlacement(emptied.rawPaths, drawn.rawPaths, emptied.transform)
       }
       : createLayer({ ...drawn, artworkKind: 'svg', sourceMimeType: 'image/svg+xml' }, card ? placeTextOnCard(card) : undefined);
-    rasterReloadSeq.current += 1;
     setTextSession({ ...textSessionRef.current, layerId: layer.id, emptied: undefined });
     appendLayer(layer);
   };
@@ -1600,7 +1625,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   };
 
   const updateTextLayer = (current: ArtworkLayer, settings: TextSettings) => {
-    const drawn = drawText(settings);
+    const drawn = drawText({ ...settings, fontFile: settings.fontFile || current.text?.fontFile || '' });
     replaceLayer(mergedLayers(), {
       ...current,
       ...drawn,
@@ -1628,6 +1653,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   // Runs on every change in the text panel, so the preview always shows what is typed.
   const handleTextChange = (settings: TextSettings): string | null => {
     const { layerId } = textSessionRef.current;
+    setTextSession({ ...textSessionRef.current, initial: settings }); // reopening the panel shows what was typed
     const current = layerId ? mergedLayers().find((layer) => layer.id === layerId) : undefined;
     try {
       setError(null);
@@ -1649,7 +1675,9 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   const setCardGuide = (guide: CardGuide) => {
     _setCardGuide(guide);
     saveCardGuide(getBrowserStorage(), guide);
-    if (!textSessionRef.current.layerId) startBlankText(DEFAULT_TEXT_SETTINGS, cardRect(guide, canvas));
+    const nextCard = cardRect(guide, canvas);
+    const { layerId, initial } = textSessionRef.current;
+    if (!layerId && nextCard) startTextSession({ ...initial, boxWidthMm: cardTextWidth(nextCard) });
   };
 
   const fitTextToCard = (layer: ArtworkLayer, settings: TextSettings, target: Rect) => {
@@ -1657,7 +1685,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     const drawn = drawText(text);
     const ink = boundsOfPaths(drawn.rawPaths);
     const top = target.y + (target.height - (ink.maxY - ink.minY)) / 2 - (ink.minY - TEXT_ORIGIN.y);
-    startTextSession(text, layer.id);
+    startTextSession(drawn.text, layer.id);
     replaceLayer(mergedLayers(), {
       ...layer, ...drawn, sourceFileName: drawn.name, transform: placeTextOnCard(target, top)
     });
@@ -1674,7 +1702,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
       dx: target.x + target.width / 2 - (placed.minX + placed.maxX) / 2,
       dy: target.y + target.height / 2 - (placed.minY + placed.maxY) / 2
     });
-    const moved = new Map(group.map((member, index) => [member.id, { ...member, transform: next[index] }]));
+    const moved = new Map(group.map((member, index) => [member.id, { ...member, transform: next[index], card: cardKey(cardGuide) }]));
     const layers = all.map((candidate) => moved.get(candidate.id) ?? candidate);
     replaceLayer(layers, moved.get(layer.id) ?? layer);
   };
@@ -1712,8 +1740,6 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     if (!choice) return;
     setTextFont(choice);
     rememberFont(getBrowserStorage(), fileName);
-    const editedText = layersRef.current.find((layer) => layer.id === textSessionRef.current.layerId)?.text;
-    setError(editedText ? handleTextChange(editedText) : null);
   };
 
   const handleOpenFontFolder = async () => {
@@ -1735,9 +1761,13 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         throw new Error('No drawable paths were found.');
       }
       // With a card guide on, the first image is fitted to the card and later ones (other pen colors) line up with it.
-      const placedArtwork = linkableLayers()[0];
+      const activePlan = layersRef.current.find((layer) => layer.id === activeLayerIdRef.current)?.planKey;
+      const partner = card && linkableLayers().find((layer) => (
+        (!activePlan || layer.planKey === activePlan)
+        && linesUpWith({ frame: layer.frame, card: layer.card, bounds: placedBounds(layer).bounds }, frame, cardGuide, card)
+      ));
       const transform = !card ? undefined
-        : placedArtwork ? matchPlacement(placedArtwork.rawPaths, paths, placedArtwork.transform)
+        : partner ? matchPlacement(partner.rawPaths, paths, partner.transform)
           : placeFrameOnCard(paths, frame, card);
 
       const nextLayer = createLayer({
@@ -1745,7 +1775,9 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         rawPaths: paths,
         artworkKind: isSvg ? 'svg' : 'raster',
         sourceMimeType: inferImageMimeType(file),
-        sourceDataUrl: dataUrl
+        sourceDataUrl: dataUrl,
+        frame,
+        card: cardKey(cardGuide)
       }, transform);
       if (!isSvg) layerRasterSourceFilesRef.current.set(nextLayer.id, file);
       appendLayer(nextLayer);
@@ -2312,7 +2344,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
             units={units}
             library={fontLibrary}
             selectedFont={textFont?.fileName ?? null}
-            initial={previewLayers.find((layer) => layer.id === textSession.layerId)?.text ?? textSession.initial}
+            initial={textSession.initial}
             editing={textSession.layerId !== null}
             onSelectFont={handleSelectFont}
             onOpenFontFolder={() => void handleOpenFontFolder()}

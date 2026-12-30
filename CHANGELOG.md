@@ -4,6 +4,35 @@ All notable project changes should be recorded here during each coding session.
 Use the newest package version as the heading, and include both commit-message
 level summaries and practical details that help future sessions ramp up quickly.
 
+## [0.0.15] - 2026-12-29
+
+### Fixed (review of the text tool and card guides)
+
+- Clearing one text layer and typing again, or importing an image, no longer
+  removes the other text layers.
+- A text layer remembers its font file, so editing an old plan never redraws it
+  in a different font. A missing font is named instead of being replaced.
+- An image that finishes tracing after another layer was selected updates its own
+  layer instead of the selected one.
+- New images line up with earlier artwork only if they have the same shape and
+  were placed on the same card. Otherwise they are fitted to the current card.
+- Changing the card keeps typed text and formatting, and reopening the Text panel
+  shows the current text.
+- Large backward-slanted text is no longer refused when it fits the bed.
+
+### Notes
+
+- Windows Smart App Control can block the unsigned packaged `.exe` (seen with
+  0.0.14). Running from the project folder with `npm run dev` still works.
+- Known: editing artwork while a job runs makes the progress overlay inaccurate.
+  The machine keeps running the job it was sent. This predates the text tool.
+
+### Verification
+
+- `npm run lint`, `npm test -- --runInBand --testPathIgnorePatterns hardware`
+  (108 tests) and `npm run build` completed, and the fixes were checked in the
+  running app. Not packaged, and not yet plotted.
+
 ## [0.0.14] - 2026-12-29
 
 ### Added

@@ -40,6 +40,17 @@ export function chooseFont(library: FontLibrary, storage: FontStorage | undefine
   return library.fonts.find((entry) => entry.fileName === remembered) ?? library.fonts[0] ?? null;
 }
 
+/** The font a text layer was drawn with, so editing saved text never swaps the handwriting. */
+export function fontForText(library: FontLibrary, fontFile: string, fallback: LoadedFont | null): LoadedFont {
+  if (!fontFile) {
+    if (!fallback) throw new Error('Add a font to the fonts folder first.');
+    return fallback;
+  }
+  const font = library.fonts.find((entry) => entry.fileName === fontFile);
+  if (!font) throw new Error(`This text uses the font "${fontFile}", which is not in the fonts folder. Add it there or pick another font.`);
+  return font;
+}
+
 export function rememberFont(storage: FontStorage | undefined, fileName: string): void {
   try {
     storage?.setItem(FONT_CHOICE_KEY, fileName);

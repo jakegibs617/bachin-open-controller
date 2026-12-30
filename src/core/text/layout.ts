@@ -193,7 +193,10 @@ export function layoutText(settings: TextSettings, font: StrokeFont, bed: { widt
   if (drawn.reduce((sum, s) => sum + s.length, 0) > MAX_TOTAL_POINTS) throw new Error('That is too much text for one layer.');
 
   const paths = drawn.map(toPath);
-  if (paths.some(({ bounds: b }) => b.minX < 0 || b.minY < 0 || b.maxX > bed.width || b.maxY > bed.height)) {
+  // A backward slant may lean left of the text box, so the left side is checked by width, not position.
+  const left = paths.reduce((min, { bounds }) => Math.min(min, bounds.minX), Infinity);
+  const right = paths.reduce((max, { bounds }) => Math.max(max, bounds.maxX), -Infinity);
+  if (right > bed.width || right - left > bed.width || paths.some(({ bounds: b }) => b.minY < 0 || b.maxY > bed.height)) {
     throw new Error('The text runs off the plotter bed. Use smaller letters, a narrower box or less text.');
   }
   return paths;

@@ -78,6 +78,8 @@ export const TextPanel: React.FC<TextPanelProps> = ({
   const [settings, setSettings] = React.useState(initial);
   const [problem, setProblem] = React.useState<string | null>(null);
 
+  const fontFile = settings.fontFile || selectedFont || '';
+
   const change = (patch: Partial<TextSettings>) => {
     const next = { ...settings, ...patch };
     setSettings(next);
@@ -102,12 +104,18 @@ export const TextPanel: React.FC<TextPanelProps> = ({
         <label htmlFor="text-font">Font</label>
         <select
           id="text-font"
-          value={selectedFont ?? ''}
+          value={fontFile}
           disabled={library.fonts.length === 0}
           aria-describedby="text-font-hint"
-          onChange={(event) => onSelectFont(event.target.value)}
+          onChange={(event) => {
+            onSelectFont(event.target.value);
+            change({ fontFile: event.target.value });
+          }}
         >
-          {library.fonts.length === 0 && <option value="">No fonts found</option>}
+          {!fontFile && <option value="">No fonts found</option>}
+          {fontFile && !library.fonts.some((entry) => entry.fileName === fontFile) && (
+            <option value={fontFile}>{`${fontFile} (missing)`}</option>
+          )}
           {library.fonts.map(({ fileName, font }) => (
             <option key={fileName} value={fileName}>{`${font.name} (${fileName})`}</option>
           ))}

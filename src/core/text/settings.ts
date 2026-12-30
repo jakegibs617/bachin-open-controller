@@ -17,9 +17,12 @@ export interface TextSettings {
   underline: boolean;
   /** Picks which letter variants are used, so the same text always looks the same. */
   seed: number;
+  /** Font file the text was drawn with; empty means the font chosen in the app. */
+  fontFile: string;
 }
 
 export const MAX_TEXT_LENGTH = 5000;
+const MAX_FILE_NAME_LENGTH = 255;
 export const TEXT_LIMITS = {
   letterHeightMm: { min: 1, max: 100 },
   boxWidthMm: { min: 5, max: 210 },
@@ -39,7 +42,8 @@ export const DEFAULT_TEXT_SETTINGS: TextSettings = {
   slantDeg: 0,
   bold: false,
   underline: false,
-  seed: 1
+  seed: 1,
+  fontFile: ''
 };
 
 export function isWithinTextLimit(key: keyof typeof TEXT_LIMITS, value: unknown): value is number {
@@ -57,6 +61,8 @@ export function snapToTextLimit(key: keyof typeof TEXT_LIMITS, value: number, to
 /** Reads settings from a plan file. Returns undefined if anything is missing or out of range. */
 export function parseTextSettings(value: unknown): TextSettings | undefined {
   if (!isRecord(value)) return undefined;
+  const fontFile = value.fontFile ?? '';
+  if (typeof fontFile !== 'string' || fontFile.length > MAX_FILE_NAME_LENGTH) return undefined;
   const { content, align, bold, underline, letterHeightMm, boxWidthMm, lineSpacing, letterSpacingMm, slantDeg, seed } = value;
   if (typeof content !== 'string' || content.length > MAX_TEXT_LENGTH) return undefined;
   if (align !== 'left' && align !== 'center' && align !== 'right') return undefined;
@@ -66,5 +72,5 @@ export function parseTextSettings(value: unknown): TextSettings | undefined {
     || !isWithinTextLimit('lineSpacing', lineSpacing) || !isWithinTextLimit('letterSpacingMm', letterSpacingMm)
     || !isWithinTextLimit('slantDeg', slantDeg) || !isWithinTextLimit('seed', seed)
   ) return undefined;
-  return { content, align, bold, underline, letterHeightMm, boxWidthMm, lineSpacing, letterSpacingMm, slantDeg, seed };
+  return { content, align, bold, underline, letterHeightMm, boxWidthMm, lineSpacing, letterSpacingMm, slantDeg, seed, fontFile };
 }

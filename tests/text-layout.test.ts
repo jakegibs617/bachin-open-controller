@@ -2,7 +2,7 @@ import {
   DEFAULT_TEXT_SETTINGS, StrokeFont, TEXT_ORIGIN, TextSettings, layoutText, parseStrokeFont, parseTextSettings, snapToTextLimit
 } from '../src/core/text';
 import { applyArtworkTransform } from '../src/ui/artworkPlan';
-import { buildFontLibrary, chooseFont, matchPlacement, rememberFont, textLayerName } from '../src/ui/textLayer';
+import { buildFontLibrary, chooseFont, fontForText, matchPlacement, rememberFont, textLayerName } from '../src/ui/textLayer';
 import { Path } from '../src/types';
 
 const BED = { width: 180, height: 210 };
@@ -85,6 +85,9 @@ describe('text layout', () => {
     expect(slanted[0].x).toBeGreaterThan(upright[0].x + 1);
     expect(slanted[1].x).toBeCloseTo(upright[1].x, 0);
   });
+  test('large text may lean left of the text box', () => {
+    expect(() => lay({ content: 'T', letterHeightMm: 40, slantDeg: -30 })).not.toThrow();
+  });
   test('bold draws each stroke twice and underline adds one per line', () => {
     expect(lay({ bold: true })).toHaveLength(4);
     expect(lay({ content: 'aa\naa', underline: true })).toHaveLength(6);
@@ -145,6 +148,21 @@ describe('saved text layers', () => {
     expect(snapToTextLimit('letterSpacingMm', -0.079 * 25.4, 0.013)).toBe(-2);
     expect(snapToTextLimit('boxWidthMm', 211, 0.013)).toBeUndefined();
     expect(snapToTextLimit('boxWidthMm', NaN, 0.013)).toBeUndefined();
+  });
+  test('text keeps its own font, and a missing one is named', () => {
+    const contents = JSON.stringify(fontData);
+    const library = buildFontLibrary({ folder: '', files: ['a.json', 'b.json'].map((fileName) => ({ fileName, contents })), problems: [] });
+    const [a, b] = library.fonts;
+    expect(fontForText(library, 'b.json', a)).toBe(b);
+    expect(fontForText(library, '', a)).toBe(a);
+    expect(() => fontForText(library, 'gone.json', a)).toThrow('gone.json');
+    expect(() => fontForText(library, '', null)).toThrow('Add a font');
+  });
+  test('plans saved before fonts were recorded still open', () => {
+    const { fontFile, ...older } = set({ fontFile: 'a.json' });
+    expect(fontFile).toBe('a.json');
+    expect(parseTextSettings(older)?.fontFile).toBe('');
+    expect(parseTextSettings({ ...older, fontFile: 5 })).toBeUndefined();
   });
   test('names layers after their text', () => {
     expect(textLayerName(' Happy\n New Year ')).toBe('Text: Happy New Year');
