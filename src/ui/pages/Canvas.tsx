@@ -68,7 +68,10 @@ import {
   imageFrame,
   isInsideCard,
   linesUpWith,
+  CARD_OUTLINE_NAME,
+  cardOutlinePath,
   loadCardGuide,
+  maxCardMargin,
   placeFrameOnCard,
   placeTextOnCard,
   saveCardGuide
@@ -460,6 +463,8 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   const [showTextPanel, setShowTextPanel] = React.useState(false);
   const [cardGuide, _setCardGuide] = React.useState(() => loadCardGuide(getBrowserStorage()));
   const card = cardRect(cardGuide, canvas);
+  const maxMargin = maxCardMargin(cardGuide, canvas);
+  const marginLimited = cardGuide.marginMm > maxMargin;
   const [textSession, _setTextSession] = React.useState<TextSession>({
     key: 0,
     layerId: null,
@@ -657,7 +662,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   // Layers traced from one image (one per pen color) must keep their relative
   // placement, so while layers are linked, moves and resizes apply to all of them.
   // Text layers are placed on their own, so they never drag the artwork along.
-  const linkableLayers = () => mergedLayers().filter((layer) => !layer.text);
+  const linkableLayers = () => mergedLayers().filter((layer) => !layer.text && layer.name !== CARD_OUTLINE_NAME);
   const linkedLayersActive = () => {
     const linkable = linkableLayers();
     return linkLayers && linkable.length > 1 && linkable.some((layer) => layer.id === activeLayerIdRef.current);
@@ -1672,10 +1677,47 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
 
   // --- Card guide ---
 
+  const drawCardOutline = (target: Rect) => {
+    const rawPaths = [cardOutlinePath(target)];
+    return {
+      rawPaths,
+      sourceDataUrl: pathsToSvgDataUrl(rawPaths, canvas),
+      transform: { x: 0, y: 0, scale: 100, scaleY: 100, rotation: 0, flipX: false, flipY: false }
+    };
+  };
+
+  // Shows only the outline, so it is the job the Machine tab runs.
+  const handleAddCardOutline = () => {
+    if (!card) return;
+    setError(null);
+    const { transform, ...drawn } = drawCardOutline(card);
+    const layer = createLayer({
+      ...drawn, name: CARD_OUTLINE_NAME, artworkKind: 'svg', sourceMimeType: 'image/svg+xml'
+    }, transform);
+    const others = mergedLayers()
+      .filter((candidate) => candidate.name !== CARD_OUTLINE_NAME)
+      .map((candidate) => ({ ...candidate, visible: false }));
+    setLayers([...others, layer]);
+    hydrateActiveLayer(layer);
+  };
+
+  // Opening a saved plan can add a second outline, so every one follows the guide.
+  const moveCardOutline = (target: Rect) => {
+    const layers = mergedLayers();
+    if (!layers.some((layer) => layer.name === CARD_OUTLINE_NAME)) return;
+    const drawn = drawCardOutline(target);
+    const next = layers.map((layer) => (layer.name === CARD_OUTLINE_NAME ? { ...layer, ...drawn } : layer));
+    setLayers(next);
+    const active = next.find((layer) => layer.id === activeLayerIdRef.current);
+    if (active?.name === CARD_OUTLINE_NAME) hydrateActiveLayer(active);
+    else syncMachineJob();
+  };
+
   const setCardGuide = (guide: CardGuide) => {
     _setCardGuide(guide);
     saveCardGuide(getBrowserStorage(), guide);
     const nextCard = cardRect(guide, canvas);
+    if (nextCard) moveCardOutline(nextCard);
     const { layerId, initial } = textSessionRef.current;
     if (!layerId && nextCard) startTextSession({ ...initial, boxWidthMm: cardTextWidth(nextCard) });
   };
@@ -1693,7 +1735,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
 
   const fitArtworkToCard = (layer: ArtworkLayer, target: Rect) => {
     const all = mergedLayers();
-    const group = linkLayers ? all.filter((candidate) => !candidate.text) : [layer];
+    const group = linkLayers ? linkableLayers() : [layer];
     const placed = boundsOfPaths(group.map(placedBounds));
     const factor = Math.min(target.width / (placed.maxX - placed.minX), target.height / (placed.maxY - placed.minY));
     if (!Number.isFinite(factor) || factor <= 0) return;
@@ -1713,6 +1755,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     try {
       setError(null);
       if (active.text) fitTextToCard(active, active.text, card);
+      else if (active.name === CARD_OUTLINE_NAME) moveCardOutline(card);
       else fitArtworkToCard(active, card);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
@@ -2193,6 +2236,17 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
             >
               {cardGuide.orientation === 'portrait' ? 'Portrait' : 'Landscape'}
             </button>
+            <label htmlFor="card-margin">Margin ({UNIT_LABELS[units]})</label>
+            <input
+              id="card-margin"
+              type="number"
+              min={0}
+              max={displayLengthInput(maxMargin, units)}
+              step="any"
+              title="Gap between the card and the right and bottom edges of the bed"
+              value={displayLengthInput(cardGuide.marginMm, units)}
+              onChange={(event) => setCardGuide({ ...cardGuide, marginMm: Math.max(0, toMillimeters(Number(event.target.value), units)) })}
+            />
             <button
               type="button"
               className="toolbar-btn"
@@ -2202,10 +2256,26 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
             >
               Fit to card
             </button>
+            <button
+              type="button"
+              className="toolbar-btn"
+              title="Add the card's outline as a layer and hide the others, so you can plot it on a backing sheet to mark where the card goes"
+              onClick={handleAddCardOutline}
+            >
+              Add outline
+            </button>
             <span className="hint">
-              Place the card in the bottom-right corner of the bed. New images and text load onto it.
+              {cardGuide.marginMm > 0
+                ? 'Place the card this far in from the right and bottom edges of the bed.'
+                : 'Place the card in the bottom-right corner of the bed.'}
+              {' '}New images and text load onto it. Use Fit to card to move artwork already loaded.
             </span>
           </>
+        )}
+        {card && marginLimited && (
+          <span className="card-guide-warning" role="status">
+            This card only has room for a {formatLength(maxMargin, units)} margin, so that is used.
+          </span>
         )}
         {outsideCard && <span className="card-guide-warning" role="status">Some artwork is outside the card.</span>}
       </section>

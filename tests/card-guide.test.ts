@@ -1,12 +1,15 @@
 import {
-  CARD_TEXT_MARGIN_MM, CardGuide, boundsOfPaths, cardRect, cardTextWidth, imageFrame, isInsideCard, linesUpWith, loadCardGuide,
-  placeFrameOnCard, placeTextOnCard, saveCardGuide
+  CARD_TEXT_MARGIN_MM, CardGuide, boundsOfPaths, cardKey, cardRect, cardTextWidth, imageFrame, isInsideCard, linesUpWith, loadCardGuide,
+  cardOutlinePath, maxCardMargin, placeFrameOnCard, placeTextOnCard, saveCardGuide
 } from '../src/ui/cardGuide';
 import { LayerTransform, applyArtworkTransform } from '../src/ui/artworkPlan';
 import { matchPlacement } from '../src/ui/textLayer';
 import { TEXT_ORIGIN } from '../src/core/text';
-import { Path } from '../src/types';
+import { GCodeGenerator, validateGCodeJob } from '../src/core/gcode';
+import { MachineProfile, Path } from '../src/types';
+import ta4Profile from '../profiles/ta4.json';
 
+const ta4 = ta4Profile as unknown as MachineProfile;
 const BED = { width: 180, height: 210 };
 const box = (minX: number, minY: number, maxX: number, maxY: number): Path => ({
   id: 'p', segments: [{ x: minX, y: minY }, { x: maxX, y: maxY }], bounds: { minX, minY, maxX, maxY }
@@ -15,14 +18,14 @@ const place = (path: Path, t: LayerTransform) => {
   const b = path.bounds;
   return applyArtworkTransform([path], (b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2, t.scale, t.scaleY, t.x, t.y, t.rotation, t.flipX, t.flipY)[0];
 };
-const portrait4x6 = cardRect({ size: '4x6', orientation: 'portrait' }, BED)!;
+const portrait4x6 = cardRect({ size: '4x6', orientation: 'portrait', marginMm: 0 }, BED)!;
 
 describe('card guide', () => {
   test.each([
     ['4x6', 'portrait', 101.6, 152.4], ['4x6', 'landscape', 152.4, 101.6],
     ['5x7', 'portrait', 127, 177.8], ['5x7', 'landscape', 177.8, 127]
   ] as const)('%s %s sits against the right and bottom of the bed', (size, orientation, width, height) => {
-    const r = cardRect({ size, orientation }, BED)!;
+    const r = cardRect({ size, orientation, marginMm: 0 }, BED)!;
     expect(r.width).toBeCloseTo(width);
     expect(r.height).toBeCloseTo(height);
     expect(r.x + r.width).toBeCloseTo(180);
@@ -64,8 +67,8 @@ describe('card guide', () => {
   test('lines up only with same-shaped artwork placed on the same card', () => {
     const frame = imageFrame({ width: 400, height: 600 }, BED);
     const wide = imageFrame({ width: 600, height: 400 }, BED);
-    const on4x6: CardGuide = { size: '4x6', orientation: 'portrait' };
-    const on5x7: CardGuide = { size: '5x7', orientation: 'portrait' };
+    const on4x6: CardGuide = { size: '4x6', orientation: 'portrait', marginMm: 0 };
+    const on5x7: CardGuide = { size: '5x7', orientation: 'portrait', marginMm: 0 };
     const bounds = { minX: 90, maxX: 170, minY: 70, maxY: 200 };
     const placed = { frame, card: '4x6 portrait', bounds };
     expect(linesUpWith(placed, frame, on4x6, portrait4x6)).toBe(true);
@@ -77,11 +80,54 @@ describe('card guide', () => {
   test('remembers the choice and ignores damaged settings', () => {
     let saved: string | null = null;
     const storage = { getItem: () => saved, setItem: (_k: string, v: string) => { saved = v; } };
-    expect(loadCardGuide(storage)).toEqual({ size: null, orientation: 'portrait' });
-    const guide: CardGuide = { size: '5x7', orientation: 'landscape' };
+    expect(loadCardGuide(storage)).toEqual({ size: null, orientation: 'portrait', marginMm: 0 });
+    const guide: CardGuide = { size: '5x7', orientation: 'landscape', marginMm: 25.4 };
     saveCardGuide(storage, guide);
     expect(loadCardGuide(storage)).toEqual(guide);
     saved = '9x9 sideways';
-    expect(loadCardGuide(storage)).toEqual({ size: null, orientation: 'portrait' });
+    expect(loadCardGuide(storage)).toEqual({ size: null, orientation: 'portrait', marginMm: 0 });
+  });
+  test('a margin moves the card in from the right and bottom edges without resizing it', () => {
+    const r = cardRect({ size: '4x6', orientation: 'portrait', marginMm: 25.4 }, BED)!;
+    expect(r.x).toBeCloseTo(53);
+    expect(r.y).toBeCloseTo(32.2);
+    expect(r.width).toBeCloseTo(101.6);
+    expect(r.height).toBeCloseTo(152.4);
+  });
+  test('a margin too big for the bed is limited equally on both edges, so the card stays on the bed', () => {
+    const guide: CardGuide = { size: '5x7', orientation: 'landscape', marginMm: 25.4 };
+    const r = cardRect(guide, BED)!;
+    expect(maxCardMargin(guide, BED)).toBeCloseTo(2.2);
+    expect(r.x).toBeCloseTo(0);
+    expect(180 - (r.x + r.width)).toBeCloseTo(2.2);
+    expect(210 - (r.y + r.height)).toBeCloseTo(2.2);
+  });
+  test.each([0, 10, 25.4])('the outline follows the guide at a %s mm margin and runs without warnings', (marginMm) => {
+    const card = cardRect({ size: '4x6', orientation: 'portrait', marginMm }, BED)!;
+    const path = cardOutlinePath(card);
+    expect(path.bounds.minX).toBeCloseTo(card.x);
+    expect(path.bounds.maxY).toBeCloseTo(210 - marginMm);
+    expect(path.segments[4]).toMatchObject({ x: path.segments[0].x, y: path.segments[0].y });
+    const { gcode, warnings } = new GCodeGenerator(ta4, { ...BED, offsetX: 0, offsetY: 0 }).generate([path]);
+    expect(warnings).toEqual([]);
+    expect(() => validateGCodeJob(gcode, ta4)).not.toThrow();
+    expect(gcode.filter((line) => line.startsWith('G1 X'))).toHaveLength(4);
+  });
+  test.each([-5, NaN, Infinity])('ignores an unusable margin of %s', (marginMm) => {
+    expect(cardRect({ size: '4x6', orientation: 'portrait', marginMm }, BED)).toEqual(portrait4x6);
+  });
+  test('does not line new images up with artwork placed at another margin', () => {
+    const frame = imageFrame({ width: 400, height: 600 }, BED);
+    const moved: CardGuide = { size: '4x6', orientation: 'portrait', marginMm: 25.4 };
+    const bounds = { minX: 90, maxX: 150, minY: 70, maxY: 180 };
+    const card = cardRect(moved, BED)!;
+    expect(linesUpWith({ frame, card: '4x6 portrait', bounds }, frame, moved, card)).toBe(false);
+    expect(linesUpWith({ frame, card: cardKey(moved), bounds }, frame, moved, card)).toBe(true);
+  });
+  test.each([
+    ['4x6 portrait', 0], ['4x6 portrait 25.4', 25.4], ['4x6 portrait -3', 0], ['4x6 portrait junk', 0]
+  ])('reads the saved setting "%s" as a %s mm margin', (saved, marginMm) => {
+    const storage = { getItem: () => saved, setItem: () => undefined };
+    expect(loadCardGuide(storage)).toEqual({ size: '4x6', orientation: 'portrait', marginMm });
   });
 });
