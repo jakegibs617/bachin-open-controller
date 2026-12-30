@@ -635,6 +635,52 @@
       margin-top: 4px;
     }
 
+    /* ── Card guide ────────────────────────────────────── */
+    .card-guide-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; font-size: 13px; }
+    .card-guide-bar .hint { font-size: 12px; }
+    .card-guide-warning { color: var(--warn-fg); font-weight: 600; }
+
+    /* ── Text tool ─────────────────────────────────────── */
+    /* Text beside the preview, so typing is visible as it lands. */
+    @media (min-width: 900px) {
+      .canvas-workspace.with-text { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 440px); gap: 16px; align-items: start; }
+    }
+
+    .text-panel {
+      display: grid;
+      gap: 10px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      background: var(--surface-low);
+      border: 1px solid var(--outline-faint);
+      border-radius: var(--r-sm);
+      font-size: 13px;
+    }
+
+    .text-panel-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+    .text-font-hint { margin: 0; font-size: 12px; }
+    .text-font-hint code { user-select: all; overflow-wrap: anywhere; }
+    .text-align-group { display: inline-flex; gap: 4px; }
+    .text-field { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; }
+    .text-field label { font-weight: 600; }
+    .text-add-btn { margin-left: auto; }
+
+    .text-panel textarea,
+    .text-panel select,
+    .text-field input {
+      padding: 6px 8px;
+      border: 1px solid var(--outline);
+      border-radius: var(--r-sm);
+      background: var(--control-bg);
+      color: var(--on-surface);
+      font: inherit;
+    }
+
+    .text-panel textarea { width: 100%; box-sizing: border-box; resize: vertical; line-height: 1.5; font-size: 14px; }
+    .text-field input { width: 72px; }
+    .text-field input[aria-invalid="true"] { border-color: var(--danger); }
+    .text-panel .error-message { margin: 0; }
+
     /* ── Raster settings strip ─────────────────────────── */
     .raster-settings {
       display: flex;

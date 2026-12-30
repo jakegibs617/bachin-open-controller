@@ -37,6 +37,44 @@ import {
   transformLayersTogether,
   withSavedAtNow
 } from '../artworkPlan';
+import {
+  DEFAULT_TEXT_SETTINGS,
+  TEXT_ORIGIN,
+  TextSettings,
+  layoutText,
+  parseTextSettings
+} from '../../core/text';
+import {
+  EMPTY_FONT_LIBRARY,
+  FontLibrary,
+  LoadedFont,
+  buildFontLibrary,
+  chooseFont,
+  fontForText,
+  matchPlacement,
+  pathsToSvgDataUrl,
+  rememberFont,
+  textLayerName
+} from '../textLayer';
+import {
+  CARDS,
+  CardGuide,
+  CardSize,
+  Rect,
+  boundsOfPaths,
+  cardKey,
+  cardRect,
+  cardTextWidth,
+  imageFrame,
+  isInsideCard,
+  linesUpWith,
+  loadCardGuide,
+  placeFrameOnCard,
+  placeTextOnCard,
+  saveCardGuide
+} from '../cardGuide';
+import { FontFolder } from '../../core/fontFolder';
+import { TextPanel } from '../TextPanel';
 import ta4Profile from '../../../profiles/ta4.json';
 import { PreparedJob } from '../App';
 
@@ -44,6 +82,20 @@ type IpcResult<T = unknown> = { ok: true; data?: T } | { ok: false; error: strin
 
 interface ProjectApi {
   save: (projectData: unknown, filePath?: string) => Promise<IpcResult>;
+}
+
+interface FontsApi {
+  list: () => Promise<IpcResult<FontFolder>>;
+  openFolder: () => Promise<IpcResult>;
+}
+
+/** What the text panel is editing. layerId is null while the text has no layer yet. */
+interface TextSession {
+  key: number;
+  layerId: string | null;
+  initial: TextSettings;
+  /** The layer that was emptied by deleting all its text, so typing again puts it back in place. */
+  emptied?: ArtworkLayer;
 }
 
 type LoadedSavedProjectData = SavedProjectData & { filePath?: string };
@@ -97,6 +149,9 @@ type PlanInfo = {
   filePath?: string;
 };
 
+/** Imported paths plus the area of the bed the whole image covers. */
+type PreparedArtwork = { paths: Path[]; frame: Rect };
+
 type ArtworkLayer = {
   id: string;
   planKey: string;
@@ -111,6 +166,11 @@ type ArtworkLayer = {
   visible: boolean;
   previewColor?: string;
   actionSpeeds: { travelSpeed: number; drawingSpeed: number; penSpeed: number };
+  /** Image area on the bed and the card it was placed on; used to line up later images. Not saved. */
+  frame?: Rect;
+  card?: string;
+  /** Set on layers made with the text tool, so the text stays editable. */
+  text?: TextSettings;
 };
 
 const RASTER_MODE_HINTS: Record<RasterMode, string> = {
@@ -139,6 +199,7 @@ const ACTIVE_LAYER_COLOR = '#1f7a4d';
 const INACTIVE_LAYER_COLORS = ['#a855f7', '#dc2626', '#0891b2', '#ea580c'];
 const INACTIVE_LAYER_OPACITY = 0.5;
 
+const CARD_BORDER_MM = 0.8;
 const ROTATE_HANDLE_DIST = 10; // mm from top edge to rotation handle
 const MAGNIFIER_ZOOM = 4; // how much the magnifier window enlarges the artwork
 const MAGNIFIER_WINDOW_WIDTH = 220; // px width of the picture-in-picture window
@@ -332,6 +393,16 @@ function buildProgressStrokes(gcode: string[], origin: string): ProgressStroke[]
   return strokes;
 }
 
+/** A layer's outline after its transform, as a path with bounds only. */
+function placedBounds(layer: Pick<ArtworkLayer, 'rawPaths' | 'transform'>): Path {
+  const raw = boundsOfPaths(layer.rawPaths);
+  const t = layer.transform;
+  return applyArtworkTransform(
+    [{ id: 'bounds', segments: [], bounds: raw }],
+    (raw.minX + raw.maxX) / 2, (raw.minY + raw.maxY) / 2, t.scale, t.scaleY, t.x, t.y, t.rotation, t.flipX, t.flipY
+  )[0];
+}
+
 export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJobChange, jobProgress }) => {
   const defaultActionSpeeds = defaultActionSpeedSettings(profile);
   const [initialActionSpeeds] = React.useState(() => loadActionSpeedSettings(
@@ -386,6 +457,22 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     setMagnifierPos(null);
   };
   const [isDragging, setIsDragging] = React.useState(false);
+  const [showTextPanel, setShowTextPanel] = React.useState(false);
+  const [cardGuide, _setCardGuide] = React.useState(() => loadCardGuide(getBrowserStorage()));
+  const card = cardRect(cardGuide, canvas);
+  const [textSession, _setTextSession] = React.useState<TextSession>({
+    key: 0,
+    layerId: null,
+    initial: card ? { ...DEFAULT_TEXT_SETTINGS, boxWidthMm: cardTextWidth(card) } : DEFAULT_TEXT_SETTINGS
+  });
+  const textSessionRef = React.useRef(textSession);
+  const setTextSession = (session: TextSession) => { textSessionRef.current = session; _setTextSession(session); };
+  const [fontLibrary, _setFontLibrary] = React.useState(EMPTY_FONT_LIBRARY);
+  const fontLibraryRef = React.useRef(EMPTY_FONT_LIBRARY);
+  const setFontLibrary = (library: FontLibrary) => { fontLibraryRef.current = library; _setFontLibrary(library); };
+  const [textFont, _setTextFont] = React.useState<LoadedFont | null>(null);
+  const textFontRef = React.useRef<LoadedFont | null>(null);
+  const setTextFont = (font: LoadedFont | null) => { textFontRef.current = font; _setTextFont(font); };
   const [, _setLayers] = React.useState<ArtworkLayer[]>([]);
   const layersRef = React.useRef<ArtworkLayer[]>([]);
   const setLayers = (update: ArtworkLayer[] | ((current: ArtworkLayer[]) => ArtworkLayer[])) => {
@@ -554,7 +641,10 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         travelSpeed: travelSpeedRef.current,
         drawingSpeed: drawingSpeedRef.current,
         penSpeed: penSpeedRef.current
-      }
+      },
+      frame: existingLayer?.frame,
+      card: existingLayer?.card,
+      text: existingLayer?.text
     };
   };
 
@@ -566,7 +656,12 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
 
   // Layers traced from one image (one per pen color) must keep their relative
   // placement, so while layers are linked, moves and resizes apply to all of them.
-  const linkedLayersActive = () => linkLayers && layersRef.current.length > 1;
+  // Text layers are placed on their own, so they never drag the artwork along.
+  const linkableLayers = () => mergedLayers().filter((layer) => !layer.text);
+  const linkedLayersActive = () => {
+    const linkable = linkableLayers();
+    return linkLayers && linkable.length > 1 && linkable.some((layer) => layer.id === activeLayerIdRef.current);
+  };
 
   const applyLinkedChange = (
     base: ArtworkLayer[],
@@ -750,17 +845,34 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
   const reloadRasterArtwork = async (settings: RasterTraceSettings) => {
     if (artworkKind !== 'raster') return;
     const reloadId = ++rasterReloadSeq.current;
+    const targetId = activeLayerIdRef.current;
     setError(null);
     try {
       const file = await getReloadableRasterFile();
       if (!file || reloadId !== rasterReloadSeq.current) return;
 
-      const paths = await prepareRasterPaths(file, settings);
+      const { paths } = await prepareRasterPaths(file, settings);
       if (reloadId !== rasterReloadSeq.current) return;
       if (paths.length === 0) {
         throw new Error('No drawable paths were found.');
       }
 
+      // Another layer was selected while tracing: update the image's own layer, not the selected one.
+      if (activeLayerIdRef.current !== targetId) {
+        setLayers((current) => current.map((layer) => (layer.id === targetId
+          ? { ...layer, rawPaths: paths, rasterSettings: settings, transform: matchPlacement(layer.rawPaths, paths, layer.transform) }
+          : layer)));
+        syncMachineJob();
+        return;
+      }
+
+      // New trace settings change the ink's center, so adjust the offset to keep the image where it was.
+      const before = snapshotActiveLayer();
+      if (before && before.rawPaths.length > 0) {
+        const kept = matchPlacement(before.rawPaths, paths, before.transform);
+        setOffsetX(kept.x);
+        setOffsetY(kept.y);
+      }
       setRawPaths(paths);
       const bounds = computeAllBounds(paths);
       const scaleX = imageScaleXRef.current;
@@ -822,7 +934,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
       startAngle: 0,
       rawBounds: bounds,
       center: { x: (bounds.minX + bounds.maxX) / 2, y: (bounds.minY + bounds.maxY) / 2 },
-      linkedStart: linkedLayersActive() ? mergedLayers() : undefined
+      linkedStart: linkedLayersActive() ? linkableLayers() : undefined
     };
     setIsDragging(true);
     svgRef.current?.setPointerCapture(e.pointerId);
@@ -847,7 +959,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
       startAngle: 0,
       rawBounds: bounds,
       center: { x: cx, y: cy },
-      linkedStart: linkedLayersActive() ? mergedLayers() : undefined
+      linkedStart: linkedLayersActive() ? linkableLayers() : undefined
     };
     setIsDragging(true);
     svgRef.current?.setPointerCapture(e.pointerId);
@@ -945,7 +1057,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     const dx = axis === 'x' ? value : offsetXRef.current;
     const dy = axis === 'y' ? value : offsetYRef.current;
     if (linkedLayersActive()) {
-      applyLinkedChange(mergedLayers(), { dx: dx - offsetXRef.current, dy: dy - offsetYRef.current });
+      applyLinkedChange(linkableLayers(), { dx: dx - offsetXRef.current, dy: dy - offsetYRef.current });
       return;
     }
     setOffsetX(dx);
@@ -955,7 +1067,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
 
   const handleScaleChange = (newScale: number) => {
     if (linkedLayersActive() && imageScaleXRef.current > 0) {
-      applyLinkedChange(mergedLayers(), { factor: newScale / imageScaleXRef.current });
+      applyLinkedChange(linkableLayers(), { factor: newScale / imageScaleXRef.current });
       return;
     }
     setImageScale(newScale);
@@ -993,7 +1105,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
       const factor = axis === 'width'
         ? nextScaleX / imageScaleXRef.current
         : nextScaleY / imageScaleYRef.current;
-      applyLinkedChange(mergedLayers(), { factor });
+      applyLinkedChange(linkableLayers(), { factor });
       return;
     }
 
@@ -1070,6 +1182,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
 
   const hydrateActiveLayer = (layer: ArtworkLayer) => {
     setActiveLayerId(layer.id);
+    followLayerInTextPanel(layer);
     rawPathsRef.current = layer.rawPaths;
     _setRawPaths(layer.rawPaths);
     offsetXRef.current = layer.transform.x;
@@ -1171,7 +1284,8 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
       mimeType: layer.sourceMimeType,
       sourceDataUrl: layer.sourceDataUrl,
       rasterSettings: layer.rasterSettings,
-      actionSpeeds: layer.actionSpeeds
+      actionSpeeds: layer.actionSpeeds,
+      ...(layer.text ? { text: layer.text } : {})
     }
   });
 
@@ -1294,7 +1408,8 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
           travelSpeed,
           drawingSpeed,
           penSpeed
-        }
+        },
+        text: parseTextSettings(metadata?.text)
       };
     });
     const activeIndex = Math.max(0, loadedLayers.findIndex((layer) => layer.id === project.activeObjectId));
@@ -1426,8 +1541,210 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     setSourceDataUrl('');
     plansRef.current.clear();
     onPreparedJobChange(null);
+    startBlankText();
     setMessage('Import an SVG path file to prepare a TA4 plotting job.');
     setError(null);
+  };
+
+  // New artwork joins the active layer's plan; with nothing loaded it starts a new plan.
+  const createLayer = (
+    source: Pick<ArtworkLayer, 'name' | 'rawPaths' | 'artworkKind' | 'sourceMimeType' | 'sourceDataUrl' | 'text' | 'frame' | 'card'>,
+    transform: ArtworkTransformState = { x: 0, y: 0, scale: 100, scaleY: 100, rotation: 0, flipX: false, flipY: false }
+  ): ArtworkLayer => {
+    const activePlanKey = activeLayerIdRef.current
+      ? layersRef.current.find((layer) => layer.id === activeLayerIdRef.current)?.planKey
+      : undefined;
+    return {
+      ...source,
+      id: newArtworkId(),
+      planKey: activePlanKey ?? newPlanKey(),
+      sourceFileName: source.name,
+      rasterSettings: getRasterSettings(),
+      transform,
+      visible: true,
+      actionSpeeds: {
+        travelSpeed: travelSpeedRef.current,
+        drawingSpeed: drawingSpeedRef.current,
+        penSpeed: penSpeedRef.current
+      }
+    };
+  };
+
+  const appendLayer = (layer: ArtworkLayer) => {
+    setLayers([...mergedLayers(), layer]);
+    hydrateActiveLayer(layer);
+  };
+
+  // --- Text layers ---
+
+  const drawText = (settings: TextSettings) => {
+    const { fileName, font } = fontForText(fontLibraryRef.current, settings.fontFile, textFontRef.current);
+    const rawPaths = layoutText(settings, font, canvas);
+    return {
+      name: textLayerName(settings.content),
+      rawPaths,
+      sourceDataUrl: pathsToSvgDataUrl(rawPaths, canvas),
+      text: { ...settings, fontFile: fileName }
+    };
+  };
+
+  const startTextSession = (initial: TextSettings, layerId: string | null = null) => {
+    setTextSession({ key: textSessionRef.current.key + 1, layerId, initial });
+  };
+
+  const startBlankText = (style: TextSettings = DEFAULT_TEXT_SETTINGS, guideCard: Rect | null = card) => {
+    startTextSession({ ...style, content: '', ...(guideCard ? { boxWidthMm: cardTextWidth(guideCard) } : {}) });
+  };
+
+  // Called whenever a layer becomes active: the panel edits text layers and is blank for artwork.
+  const followLayerInTextPanel = (layer: ArtworkLayer) => {
+    const { layerId } = textSessionRef.current;
+    if (layerId === layer.id) return;
+    if (layer.text) startTextSession(layer.text, layer.id);
+    else if (layerId) startBlankText();
+  };
+
+  const addTextLayer = (settings: TextSettings) => {
+    const drawn = drawText(settings);
+    const { emptied } = textSessionRef.current;
+    const layer: ArtworkLayer = emptied
+      ? {
+        ...emptied,
+        ...drawn,
+        sourceFileName: drawn.name,
+        transform: matchPlacement(emptied.rawPaths, drawn.rawPaths, emptied.transform)
+      }
+      : createLayer({ ...drawn, artworkKind: 'svg', sourceMimeType: 'image/svg+xml' }, card ? placeTextOnCard(card) : undefined);
+    setTextSession({ ...textSessionRef.current, layerId: layer.id, emptied: undefined });
+    appendLayer(layer);
+  };
+
+  const replaceLayer = (layers: ArtworkLayer[], next: ArtworkLayer) => {
+    setLayers(layers.map((layer) => (layer.id === next.id ? next : layer)));
+    hydrateActiveLayer(next);
+  };
+
+  const updateTextLayer = (current: ArtworkLayer, settings: TextSettings) => {
+    const drawn = drawText({ ...settings, fontFile: settings.fontFile || current.text?.fontFile || '' });
+    replaceLayer(mergedLayers(), {
+      ...current,
+      ...drawn,
+      sourceFileName: drawn.name,
+      transform: matchPlacement(current.rawPaths, drawn.rawPaths, current.transform)
+    });
+  };
+
+  const removeEmptiedTextLayer = (emptied: ArtworkLayer) => {
+    const remaining = mergedLayers().filter((layer) => layer.id !== emptied.id);
+    setTextSession({ ...textSessionRef.current, layerId: null, emptied });
+    setLayers(remaining);
+    const next = remaining.filter((layer) => !layer.text).pop();
+    if (next) {
+      hydrateActiveLayer(next);
+      return;
+    }
+    setActiveLayerId(null);
+    setRawPaths(null);
+    setSourceDataUrl('');
+    syncMachineJob();
+    setMessage('The text is empty.');
+  };
+
+  // Runs on every change in the text panel, so the preview always shows what is typed.
+  const handleTextChange = (settings: TextSettings): string | null => {
+    const { layerId } = textSessionRef.current;
+    setTextSession({ ...textSessionRef.current, initial: settings }); // reopening the panel shows what was typed
+    const current = layerId ? mergedLayers().find((layer) => layer.id === layerId) : undefined;
+    try {
+      setError(null);
+      if (!settings.content.trim()) {
+        if (current) removeEmptiedTextLayer(current);
+      } else if (current) {
+        updateTextLayer(current, settings);
+      } else {
+        addTextLayer(settings);
+      }
+      return null;
+    } catch (caught) {
+      return caught instanceof Error ? caught.message : String(caught);
+    }
+  };
+
+  // --- Card guide ---
+
+  const setCardGuide = (guide: CardGuide) => {
+    _setCardGuide(guide);
+    saveCardGuide(getBrowserStorage(), guide);
+    const nextCard = cardRect(guide, canvas);
+    const { layerId, initial } = textSessionRef.current;
+    if (!layerId && nextCard) startTextSession({ ...initial, boxWidthMm: cardTextWidth(nextCard) });
+  };
+
+  const fitTextToCard = (layer: ArtworkLayer, settings: TextSettings, target: Rect) => {
+    const text = { ...settings, boxWidthMm: cardTextWidth(target) };
+    const drawn = drawText(text);
+    const ink = boundsOfPaths(drawn.rawPaths);
+    const top = target.y + (target.height - (ink.maxY - ink.minY)) / 2 - (ink.minY - TEXT_ORIGIN.y);
+    startTextSession(drawn.text, layer.id);
+    replaceLayer(mergedLayers(), {
+      ...layer, ...drawn, sourceFileName: drawn.name, transform: placeTextOnCard(target, top)
+    });
+  };
+
+  const fitArtworkToCard = (layer: ArtworkLayer, target: Rect) => {
+    const all = mergedLayers();
+    const group = linkLayers ? all.filter((candidate) => !candidate.text) : [layer];
+    const placed = boundsOfPaths(group.map(placedBounds));
+    const factor = Math.min(target.width / (placed.maxX - placed.minX), target.height / (placed.maxY - placed.minY));
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    const next = transformLayersTogether(group, {
+      factor,
+      dx: target.x + target.width / 2 - (placed.minX + placed.maxX) / 2,
+      dy: target.y + target.height / 2 - (placed.minY + placed.maxY) / 2
+    });
+    const moved = new Map(group.map((member, index) => [member.id, { ...member, transform: next[index], card: cardKey(cardGuide) }]));
+    const layers = all.map((candidate) => moved.get(candidate.id) ?? candidate);
+    replaceLayer(layers, moved.get(layer.id) ?? layer);
+  };
+
+  const handleFitToCard = () => {
+    const active = snapshotActiveLayer();
+    if (!active || !card) return;
+    try {
+      setError(null);
+      if (active.text) fitTextToCard(active, active.text, card);
+      else fitArtworkToCard(active, card);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+
+  const fontsApi = () => (window as unknown as { api?: { fonts?: FontsApi } }).api?.fonts;
+
+  const refreshFonts = async () => {
+    const result = await fontsApi()?.list();
+    if (!result) return;
+    if (!result.ok || !result.data) {
+      setError(`Could not read the fonts folder: ${result.ok ? 'no data' : result.error}`);
+      return;
+    }
+    const library = buildFontLibrary(result.data);
+    setFontLibrary(library);
+    setTextFont(chooseFont(library, getBrowserStorage()));
+  };
+
+  React.useEffect(() => { void refreshFonts(); }, []);
+
+  const handleSelectFont = (fileName: string) => {
+    const choice = fontLibrary.fonts.find((entry) => entry.fileName === fileName);
+    if (!choice) return;
+    setTextFont(choice);
+    rememberFont(getBrowserStorage(), fileName);
+  };
+
+  const handleOpenFontFolder = async () => {
+    const result = await fontsApi()?.openFolder();
+    if (result && !result.ok) setError(`Could not open the fonts folder: ${result.error}`);
   };
 
   const importArtwork = async (file: File | undefined) => {
@@ -1439,46 +1756,31 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     try {
       const isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
       const dataUrl = await fileToDataUrl(file);
-      const paths = isSvg ? await prepareSvgPaths(file) : await prepareRasterPaths(file, getRasterSettings());
+      const { paths, frame } = isSvg ? await prepareSvgPaths(file) : await prepareRasterPaths(file, getRasterSettings());
       if (paths.length === 0) {
         throw new Error('No drawable paths were found.');
       }
+      // With a card guide on, the first image is fitted to the card and later ones (other pen colors) line up with it.
+      const activePlan = layersRef.current.find((layer) => layer.id === activeLayerIdRef.current)?.planKey;
+      const partner = card && linkableLayers().find((layer) => (
+        (!activePlan || layer.planKey === activePlan)
+        && linesUpWith({ frame: layer.frame, card: layer.card, bounds: placedBounds(layer).bounds }, frame, cardGuide, card)
+      ));
+      const transform = !card ? undefined
+        : partner ? matchPlacement(partner.rawPaths, paths, partner.transform)
+          : placeFrameOnCard(paths, frame, card);
 
-      // New artwork joins the active layer's plan; with nothing loaded it starts a new plan.
-      const activePlanKey = activeLayerIdRef.current
-        ? layersRef.current.find((layer) => layer.id === activeLayerIdRef.current)?.planKey
-        : undefined;
-      const id = newArtworkId();
-      const nextLayer: ArtworkLayer = {
-        id,
-        planKey: activePlanKey ?? newPlanKey(),
+      const nextLayer = createLayer({
         name: file.name,
         rawPaths: paths,
         artworkKind: isSvg ? 'svg' : 'raster',
-        sourceFileName: file.name,
         sourceMimeType: inferImageMimeType(file),
         sourceDataUrl: dataUrl,
-        rasterSettings: getRasterSettings(),
-        transform: {
-          x: 0,
-          y: 0,
-          scale: 100,
-          scaleY: 100,
-          rotation: 0,
-          flipX: false,
-          flipY: false
-        },
-        visible: true,
-        actionSpeeds: {
-          travelSpeed: travelSpeedRef.current,
-          drawingSpeed: drawingSpeedRef.current,
-          penSpeed: penSpeedRef.current
-        }
-      };
-      const nextLayers = activeLayerIdRef.current ? [...mergedLayers(), nextLayer] : [nextLayer];
-      setLayers(nextLayers);
-      if (!isSvg) layerRasterSourceFilesRef.current.set(id, file);
-      hydrateActiveLayer(nextLayer);
+        frame,
+        card: cardKey(cardGuide)
+      }, transform);
+      if (!isSvg) layerRasterSourceFilesRef.current.set(nextLayer.id, file);
+      appendLayer(nextLayer);
 
       console.info('[Artwork] imported artwork', {
         name: file.name,
@@ -1494,14 +1796,16 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
     }
   };
 
-  const prepareSvgPaths = async (file: File): Promise<Path[]> => {
+  const prepareSvgPaths = async (file: File): Promise<PreparedArtwork> => {
     const svgContent = await file.text();
     const parser = new SVGParser();
     const rawParsedPaths = parser.parse(svgContent);
-    return normalizePaths(rawParsedPaths);
+    const paths = normalizePaths(rawParsedPaths);
+    const ink = boundsOfPaths(paths);
+    return { paths, frame: { x: ink.minX, y: ink.minY, width: ink.maxX - ink.minX, height: ink.maxY - ink.minY } };
   };
 
-  const prepareRasterPaths = async (file: File, settings: RasterTraceSettings): Promise<Path[]> => {
+  const prepareRasterPaths = async (file: File, settings: RasterTraceSettings): Promise<PreparedArtwork> => {
     const startedAt = performance.now();
     const image = await loadRasterSource(file);
     const decodedAt = performance.now();
@@ -1556,7 +1860,7 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
       paths: smoothed.length,
       durationMs: Math.round(performance.now() - decodedAt)
     });
-    return smoothed;
+    return { paths: smoothed, frame: imageFrame({ width, height }, canvas) };
   };
 
   const loadRasterSource = async (file: File): Promise<RasterSource> => {
@@ -1638,6 +1942,11 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
 
   // Renders the grid + artwork layers shared by the main preview and the
   // magnifier window. Pattern ids are suffixed so the two SVGs don't collide.
+  const guideStyle = cardGuide.size ? CARDS[cardGuide.size] : null;
+  const outsideCard = card !== null && previewLayers.some((layer) => (
+    layer.visible && layer.rawPaths.length > 0 && !isInsideCard(placedBounds(layer).bounds, card)
+  ));
+
   const renderPreviewScene = (idSuffix: string, interactive: boolean) => {
     const minorId = `gridMinor-${idSuffix}`;
     const majorId = `gridMajor-${idSuffix}`;
@@ -1666,6 +1975,26 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         {/* Grid overlay */}
         {showGrid && (
           <rect x="0" y="0" width={canvas.width} height={canvas.height} fill={`url(#${majorId})`} style={{ pointerEvents: 'none' }} />
+        )}
+
+        {/* Card guide */}
+        {card && guideStyle && (
+          <g style={{ pointerEvents: 'none' }}>
+            <rect
+              className="card-guide"
+              x={card.x + CARD_BORDER_MM / 2}
+              y={card.y + CARD_BORDER_MM / 2}
+              width={card.width - CARD_BORDER_MM}
+              height={card.height - CARD_BORDER_MM}
+              fill={guideStyle.color}
+              fillOpacity="0.05"
+              stroke={guideStyle.color}
+              strokeWidth={CARD_BORDER_MM}
+            />
+            <text x={card.x + 1} y={card.y - 1.5} fontSize="5" fontWeight="600" fill={guideStyle.color}>
+              {guideStyle.label} card
+            </text>
+          </g>
         )}
 
         {!isPrinting && inactivePreviewLayers.map((layer) => (
@@ -1753,6 +2082,14 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         </button>
         <button
           type="button"
+          className={`toolbar-btn${showTextPanel ? ' active' : ''}`}
+          aria-pressed={showTextPanel}
+          onClick={() => setShowTextPanel((shown) => !shown)}
+        >
+          Text
+        </button>
+        <button
+          type="button"
           className={`toolbar-btn${showGrid ? ' active' : ''}`}
           onClick={() => setShowGrid(!showGrid)}
         >
@@ -1831,6 +2168,47 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         <p className="status-message">{message}</p>
         {error && <p className="error-message">{error}</p>}
       </div>
+
+      <section className="card-guide-bar" aria-label="Card guide">
+        <strong>Card</strong>
+        {([null, ...Object.keys(CARDS)] as (CardSize | null)[]).map((size) => (
+          <button
+            key={size ?? 'none'}
+            type="button"
+            className={`toolbar-btn${cardGuide.size === size ? ' active' : ''}`}
+            aria-pressed={cardGuide.size === size}
+            style={size ? { borderColor: CARDS[size].color, ...(cardGuide.size === size ? { background: CARDS[size].color, color: '#fff' } : {}) } : undefined}
+            onClick={() => setCardGuide({ ...cardGuide, size })}
+          >
+            {size ? CARDS[size].label : 'None'}
+          </button>
+        ))}
+        {card && (
+          <>
+            <button
+              type="button"
+              className="toolbar-btn"
+              title="Switch between portrait and landscape"
+              onClick={() => setCardGuide({ ...cardGuide, orientation: cardGuide.orientation === 'portrait' ? 'landscape' : 'portrait' })}
+            >
+              {cardGuide.orientation === 'portrait' ? 'Portrait' : 'Landscape'}
+            </button>
+            <button
+              type="button"
+              className="toolbar-btn"
+              disabled={!rawPaths}
+              title="Artwork: scale to fill the card. Text: wrap to the card and center it top to bottom."
+              onClick={handleFitToCard}
+            >
+              Fit to card
+            </button>
+            <span className="hint">
+              Place the card in the bottom-right corner of the bed. New images and text load onto it.
+            </span>
+          </>
+        )}
+        {outsideCard && <span className="card-guide-warning" role="status">Some artwork is outside the card.</span>}
+      </section>
 
       <section className="raster-settings" aria-label="Raster trace settings">
         <label htmlFor="raster-mode">Raster mode</label>
@@ -1959,163 +2337,180 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
         </button>
       </section>
 
-      <div className="work-area-preview svg-preview" aria-label="TA4 work area preview" style={{ position: 'relative' }}>
-        <svg
-          ref={svgRef}
-          viewBox={`0 0 ${canvas.width} ${canvas.height}`}
-          role="img"
-          aria-label="Imported SVG preview"
-          style={{ userSelect: 'none', display: 'block', width: '100%', height: '100%', cursor: magnifierActive ? 'crosshair' : undefined }}
-          onPointerMove={handleSvgPointerMove}
-          onPointerUp={handleSvgPointerUp}
-          onPointerLeave={clearMagnifierPos}
-        >
-          {renderPreviewScene('main', true)}
+      <div className={`canvas-workspace${showTextPanel ? ' with-text' : ''}`}>
+        {showTextPanel && (
+          <TextPanel
+            key={textSession.key}
+            units={units}
+            library={fontLibrary}
+            selectedFont={textFont?.fileName ?? null}
+            initial={textSession.initial}
+            editing={textSession.layerId !== null}
+            onSelectFont={handleSelectFont}
+            onOpenFontFolder={() => void handleOpenFontFolder()}
+            onRefreshFonts={() => void refreshFonts()}
+            onChange={handleTextChange}
+            onNewText={startBlankText}
+          />
+        )}
+        <div className="work-area-preview svg-preview" aria-label="TA4 work area preview" style={{ position: 'relative' }}>
+          <svg
+            ref={svgRef}
+            viewBox={`0 0 ${canvas.width} ${canvas.height}`}
+            role="img"
+            aria-label="Imported SVG preview"
+            style={{ userSelect: 'none', display: 'block', width: '100%', height: '100%', cursor: magnifierActive ? 'crosshair' : undefined }}
+            onPointerMove={handleSvgPointerMove}
+            onPointerUp={handleSvgPointerUp}
+            onPointerLeave={clearMagnifierPos}
+          >
+            {renderPreviewScene('main', true)}
 
-          {rawPaths && !isPrinting && (
-            <>
-              {/* Selection polygon — follows rotation */}
-              {displayCorners && (
-                <polygon
-                  points={displayCorners.map((c) => `${c.x},${c.y}`).join(' ')}
-                  fill="none"
-                  stroke="var(--accent-blue)"
-                  strokeWidth="0.5"
-                  strokeDasharray="2 1.5"
-                  style={{ pointerEvents: 'none' }}
-                />
-              )}
-
-              {/* Resize handle: bottom-right corner */}
-              {displayCorners && (
-                <circle
-                  cx={displayCorners[2].x}
-                  cy={displayCorners[2].y}
-                  r={2.5}
-                  fill="var(--accent-blue)"
-                  stroke="var(--canvas-paper)"
-                  strokeWidth="0.6"
-                  style={{ cursor: isDragging && dragMode === 'resize' ? 'grabbing' : 'nwse-resize' }}
-                  onPointerDown={handleResizePointerDown}
-                />
-              )}
-
-              {/* Rotation handle: arm + circle above top-center */}
-              {topCenter && rotateHandle && (
-                <>
-                  <line
-                    x1={topCenter.x}
-                    y1={topCenter.y}
-                    x2={rotateHandle.x}
-                    y2={rotateHandle.y}
+            {rawPaths && !isPrinting && (
+              <>
+                {/* Selection polygon — follows rotation */}
+                {displayCorners && (
+                  <polygon
+                    points={displayCorners.map((c) => `${c.x},${c.y}`).join(' ')}
+                    fill="none"
                     stroke="var(--accent-blue)"
                     strokeWidth="0.5"
+                    strokeDasharray="2 1.5"
                     style={{ pointerEvents: 'none' }}
                   />
+                )}
+
+                {/* Resize handle: bottom-right corner */}
+                {displayCorners && (
                   <circle
-                    cx={rotateHandle.x}
-                    cy={rotateHandle.y}
+                    cx={displayCorners[2].x}
+                    cy={displayCorners[2].y}
                     r={2.5}
                     fill="var(--accent-blue)"
                     stroke="var(--canvas-paper)"
                     strokeWidth="0.6"
-                    style={{ cursor: isDragging && dragMode === 'rotate' ? 'grabbing' : 'crosshair' }}
-                    onPointerDown={handleRotatePointerDown}
+                    style={{ cursor: isDragging && dragMode === 'resize' ? 'grabbing' : 'nwse-resize' }}
+                    onPointerDown={handleResizePointerDown}
                   />
-                </>
-              )}
-            </>
-          )}
+                )}
 
-          {/* Print progress overlay */}
-          {isPrinting && jobProgress && progressStrokes.length > 0 && (() => {
-            const sent = jobProgress.sent;
-            let curX: number | null = null;
-            let curY: number | null = null;
+                {/* Rotation handle: arm + circle above top-center */}
+                {topCenter && rotateHandle && (
+                  <>
+                    <line
+                      x1={topCenter.x}
+                      y1={topCenter.y}
+                      x2={rotateHandle.x}
+                      y2={rotateHandle.y}
+                      stroke="var(--accent-blue)"
+                      strokeWidth="0.5"
+                      style={{ pointerEvents: 'none' }}
+                    />
+                    <circle
+                      cx={rotateHandle.x}
+                      cy={rotateHandle.y}
+                      r={2.5}
+                      fill="var(--accent-blue)"
+                      stroke="var(--canvas-paper)"
+                      strokeWidth="0.6"
+                      style={{ cursor: isDragging && dragMode === 'rotate' ? 'grabbing' : 'crosshair' }}
+                      onPointerDown={handleRotatePointerDown}
+                    />
+                  </>
+                )}
+              </>
+            )}
 
-            const strokeEls = progressStrokes.map((stroke, i) => {
-              const allPoints = [stroke.startPoint, ...stroke.drawPoints];
-              const splitAt = stroke.drawPoints.findIndex(p => p.lineIdx >= sent);
+            {/* Print progress overlay */}
+            {isPrinting && jobProgress && progressStrokes.length > 0 && (() => {
+              const sent = jobProgress.sent;
+              let curX: number | null = null;
+              let curY: number | null = null;
 
-              let doneStr: string | null = null;
-              let pendingStr: string | null = null;
+              const strokeEls = progressStrokes.map((stroke, i) => {
+                const allPoints = [stroke.startPoint, ...stroke.drawPoints];
+                const splitAt = stroke.drawPoints.findIndex(p => p.lineIdx >= sent);
 
-              const pts = (arr: ProgressStrokePoint[]) =>
-                arr.map(p => `${p.x.toFixed(3)},${p.y.toFixed(3)}`).join(' ');
+                let doneStr: string | null = null;
+                let pendingStr: string | null = null;
 
-              if (splitAt === -1) {
-                doneStr = pts(allPoints);
-                const last = stroke.drawPoints[stroke.drawPoints.length - 1];
-                if (last) { curX = last.x; curY = last.y; }
-              } else if (splitAt === 0) {
-                pendingStr = pts(allPoints);
-              } else {
-                doneStr = pts(allPoints.slice(0, splitAt + 1));
-                pendingStr = pts(allPoints.slice(splitAt));
-                const lastDone = stroke.drawPoints[splitAt - 1];
-                if (lastDone) { curX = lastDone.x; curY = lastDone.y; }
-              }
+                const pts = (arr: ProgressStrokePoint[]) =>
+                  arr.map(p => `${p.x.toFixed(3)},${p.y.toFixed(3)}`).join(' ');
+
+                if (splitAt === -1) {
+                  doneStr = pts(allPoints);
+                  const last = stroke.drawPoints[stroke.drawPoints.length - 1];
+                  if (last) { curX = last.x; curY = last.y; }
+                } else if (splitAt === 0) {
+                  pendingStr = pts(allPoints);
+                } else {
+                  doneStr = pts(allPoints.slice(0, splitAt + 1));
+                  pendingStr = pts(allPoints.slice(splitAt));
+                  const lastDone = stroke.drawPoints[splitAt - 1];
+                  if (lastDone) { curX = lastDone.x; curY = lastDone.y; }
+                }
+
+                return (
+                  <g key={i}>
+                    {doneStr && (
+                      <polyline points={doneStr} fill="none" stroke="var(--plot-done)" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
+                    )}
+                    {pendingStr && (
+                      <polyline points={pendingStr} fill="none" stroke="var(--plot-pending)" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
+                    )}
+                  </g>
+                );
+              });
 
               return (
-                <g key={i}>
-                  {doneStr && (
-                    <polyline points={doneStr} fill="none" stroke="var(--plot-done)" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
-                  )}
-                  {pendingStr && (
-                    <polyline points={pendingStr} fill="none" stroke="var(--plot-pending)" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
+                <g style={{ pointerEvents: 'none' }}>
+                  {strokeEls}
+                  {curX !== null && curY !== null && (
+                    <circle cx={curX} cy={curY} r={1.8} fill="var(--accent-blue)" stroke="var(--canvas-paper)" strokeWidth="0.5" />
                   )}
                 </g>
               );
-            });
+            })()}
+          </svg>
 
+          {/* Magnifier: a picture-in-picture window that enlarges the area under the cursor */}
+          {magnifierActive && magnifierPos && (() => {
+            const aspect = canvas.height / canvas.width;
+            const winW = MAGNIFIER_WINDOW_WIDTH;
+            const winH = Math.round(winW * aspect);
+            const regionW = canvas.width / MAGNIFIER_ZOOM;
+            const regionH = canvas.height / MAGNIFIER_ZOOM;
+            const vx = Math.max(0, Math.min(canvas.width - regionW, magnifierPos.x - regionW / 2));
+            const vy = Math.max(0, Math.min(canvas.height - regionH, magnifierPos.y - regionH / 2));
             return (
-              <g style={{ pointerEvents: 'none' }}>
-                {strokeEls}
-                {curX !== null && curY !== null && (
-                  <circle cx={curX} cy={curY} r={1.8} fill="var(--accent-blue)" stroke="var(--canvas-paper)" strokeWidth="0.5" />
-                )}
-              </g>
+              <div
+                className="magnifier-pip"
+                style={{
+                  position: 'absolute',
+                  top: 8,
+                  right: 8,
+                  width: winW,
+                  height: winH,
+                  border: '2px solid #2563eb',
+                  borderRadius: 8,
+                  overflow: 'hidden',
+                  background: '#fff',
+                  boxShadow: '0 2px 10px rgba(0,0,0,0.25)',
+                  pointerEvents: 'none'
+                }}
+              >
+                <svg
+                  viewBox={`${vx} ${vy} ${regionW} ${regionH}`}
+                  width="100%"
+                  height="100%"
+                  style={{ display: 'block' }}
+                >
+                  {renderPreviewScene('magnifier', false)}
+                </svg>
+              </div>
             );
           })()}
-        </svg>
-
-        {/* Magnifier: a picture-in-picture window that enlarges the area under the cursor */}
-        {magnifierActive && magnifierPos && (() => {
-          const aspect = canvas.height / canvas.width;
-          const winW = MAGNIFIER_WINDOW_WIDTH;
-          const winH = Math.round(winW * aspect);
-          const regionW = canvas.width / MAGNIFIER_ZOOM;
-          const regionH = canvas.height / MAGNIFIER_ZOOM;
-          const vx = Math.max(0, Math.min(canvas.width - regionW, magnifierPos.x - regionW / 2));
-          const vy = Math.max(0, Math.min(canvas.height - regionH, magnifierPos.y - regionH / 2));
-          return (
-            <div
-              className="magnifier-pip"
-              style={{
-                position: 'absolute',
-                top: 8,
-                right: 8,
-                width: winW,
-                height: winH,
-                border: '2px solid #2563eb',
-                borderRadius: 8,
-                overflow: 'hidden',
-                background: '#fff',
-                boxShadow: '0 2px 10px rgba(0,0,0,0.25)',
-                pointerEvents: 'none'
-              }}
-            >
-              <svg
-                viewBox={`${vx} ${vy} ${regionW} ${regionH}`}
-                width="100%"
-                height="100%"
-                style={{ display: 'block' }}
-              >
-                {renderPreviewScene('magnifier', false)}
-              </svg>
-            </div>
-          );
-        })()}
+        </div>
       </div>
 
       {/* Image transform controls — shown only when an image is loaded */}
@@ -2173,12 +2568,12 @@ export const Canvas: React.FC<CanvasProps> = ({ units, preparedJob, onPreparedJo
             {lockAspectRatio ? 'Lock ratio' : 'Free ratio'}
           </button>
 
-          {layersRef.current.length > 1 && (
+          {linkableLayers().length > 1 && (
             <button
               type="button"
               className={`toolbar-btn transform-btn${linkLayers ? ' active' : ''}`}
               aria-pressed={linkLayers}
-              title="Move and resize all layers together so pen colors stay aligned"
+              title="Move and resize all artwork layers together so pen colors stay aligned. Text layers move on their own."
               onClick={() => setLinkLayers(!linkLayers)}
             >
               {linkLayers ? 'Layers linked' : 'Layers unlinked'}

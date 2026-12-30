@@ -4,6 +4,126 @@ All notable project changes should be recorded here during each coding session.
 Use the newest package version as the heading, and include both commit-message
 level summaries and practical details that help future sessions ramp up quickly.
 
+## [0.0.15] - 2026-12-29
+
+### Fixed (review of the text tool and card guides)
+
+- Clearing one text layer and typing again, or importing an image, no longer
+  removes the other text layers.
+- A text layer remembers its font file, so editing an old plan never redraws it
+  in a different font. A missing font is named instead of being replaced.
+- An image that finishes tracing after another layer was selected updates its own
+  layer instead of the selected one.
+- New images line up with earlier artwork only if they have the same shape and
+  were placed on the same card. Otherwise they are fitted to the current card.
+- Changing the card keeps typed text and formatting, and reopening the Text panel
+  shows the current text.
+- Large backward-slanted text is no longer refused when it fits the bed.
+
+### Notes
+
+- Windows Smart App Control can block the unsigned packaged `.exe` (seen with
+  0.0.14). Running from the project folder with `npm run dev` still works.
+- Known: editing artwork while a job runs makes the progress overlay inaccurate.
+  The machine keeps running the job it was sent. This predates the text tool.
+
+### Verification
+
+- `npm run lint`, `npm test -- --runInBand --testPathIgnorePatterns hardware`
+  (108 tests) and `npm run build` completed, and the fixes were checked in the
+  running app. Not packaged, and not yet plotted.
+
+## [0.0.14] - 2026-12-29
+
+### Added
+
+- Text shows in the preview as it is typed; there is no "Add text" step. "New
+  text" starts another text layer. Deleting all the text removes its layer, and
+  typing again puts it back in the same place. The panel sits beside the preview.
+- Card guides on the Artwork tab: colored 4x6 and 5x7 outlines, portrait or
+  landscape, against the right side of the bed in the bottom corner. The choice
+  is remembered.
+- With a guide on, new images fit onto the card and text starts 9 mm inside it.
+  Images of the same shape always land in the same place. Later images line up
+  with the first one, so pen-color layers stay in register.
+- "Fit to card" for artwork or text already on the bed, and a warning when shown
+  artwork is outside the card.
+
+### Fixed
+
+- Changing trace settings no longer shifts an image that has been resized.
+
+### Technical details
+
+- `src/ui/cardGuide.ts` has card sizes and placement. Placement uses the whole
+  image frame, not its ink, so it does not depend on what is drawn.
+- `matchPlacement` (was `keepTextInPlace`) is shared by text edits, image reloads
+  and new pen-color layers.
+- Opened plans keep their saved placement.
+
+### Verification
+
+- `npm run lint`, `npm test -- --runInBand --testPathIgnorePatterns hardware`
+  (104 tests), `npm run build` and `npm run package` completed for 0.0.14, which
+  includes the 0.0.13 changes. Checked in the running app; not yet plotted.
+
+## [0.0.13] - 2026-12-29
+
+### Changed (text tool fonts)
+
+- Fonts now load at startup from a fonts folder,
+  `%APPDATA%\Bachin Open Controller\fonts` on Windows, replacing the
+  "Load font" button. The app creates the folder if it is missing.
+- The Text panel has a font list, "Open fonts folder" and "Refresh" buttons, and
+  a hint showing where font files go. The last font used is remembered, and
+  changing the font redraws the selected text layer.
+- A broken font file is reported by name without hiding the working ones.
+
+### Technical details
+
+- `src/core/fontFolder.ts` reads the folder (`.json` only, 50 files, 4 MB each).
+- New IPC: `fonts:list` and `fonts:openFolder`. The folder is fixed in the main
+  process and neither takes arguments from the renderer.
+
+## [0.0.12] - 2026-12-29
+
+### Added (text tool)
+
+- Artwork tab: **Text** button opens a panel for typing text and adding it as a
+  layer. Selecting a text layer edits it live, and it stays editable after
+  saving and reopening the plan.
+- Formatting (per layer): letter height, wrap width, line spacing, letter
+  spacing, slant, left/center/right alignment, bold, underline, and "Shuffle
+  letters" to pick other variants of each letter.
+- Text is drawn with single-line stroke fonts loaded from a JSON file
+  (`"format": "single-line-strokes/1"`). The app remembers the last font in
+  browser storage. No font ships with the app, and personal handwriting fonts
+  must not be committed: this repository is public.
+
+- "Layers linked" ignores text layers, so placing text never moves the artwork.
+
+### Technical details
+
+- `src/core/text/`: font parsing and limits (`strokeFont.ts`), settings and
+  their validation (`settings.ts`), layout (`layout.ts`). Layout refuses text
+  that is off the bed or uses characters missing from the font.
+- `src/ui/TextPanel.tsx` is the panel; `src/ui/textLayer.ts` has font storage and
+  `keepTextInPlace`, which keeps the text box corner still while editing.
+- Text layers are saved as `svg` artwork with an extra `metadata.text`, so older
+  versions can still open and plot them.
+- `Canvas.tsx`: layer creation moved into `createLayer` / `appendLayer`, shared by
+  file import and the text tool.
+- Security review: PASS. Follow-up fixes: tighter font limits so a damaged font
+  can't freeze the app, text left out of layer linking, and inch rounding at the
+  field limits.
+
+### Verification
+
+- `npm run lint`, `npm test -- --runInBand --testPathIgnorePatterns hardware`
+  (91 tests), `npm run build` and `npm run package` completed.
+- Checked in the running app: load font, add, format, save, reopen and edit
+  text, and layer linking. Not yet plotted on the machine.
+
 ## [0.0.11] - 2026-10-02
 
 ### Added (Claude Code workflow)
