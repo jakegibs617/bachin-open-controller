@@ -4,6 +4,31 @@ All notable project changes should be recorded here during each coding session.
 Use the newest package version as the heading, and include both commit-message
 level summaries and practical details that help future sessions ramp up quickly.
 
+## [0.0.16] - 2026-12-30
+
+### Added
+
+- Card guides have a **Margin** setting: the gap between the card and the right
+  and bottom edges of the bed. It is remembered, and new images and text load onto
+  the moved card. If the card has no room for the margin, the largest one that
+  fits is used and the Artwork tab says so (landscape 5x7 has 2.2 mm to spare).
+- **Add outline** adds the card's border as a "Card outline" layer and hides the
+  other layers, so it can be plotted on a backing sheet to mark where the card
+  goes. The outline follows the guide when the size, orientation or margin changes.
+
+### Notes
+
+- The outline layer is recognized by its name (`CARD_OUTLINE_NAME`), so this still
+  works after a plan is saved and reopened. It is left out of linked-layer moves
+  and of lining up new images.
+- Artwork already loaded does not move with the margin. Use Fit to card.
+
+### Verification
+
+- `npm run lint`, `npm test -- --runInBand --testPathIgnorePatterns hardware`
+  (121 tests), `npm run build` and `npm run package` completed. Margin and outline
+  checked in the running app without a machine connected. Not yet plotted.
+
 ## [0.0.15] - 2026-12-29
 
 ### Fixed (review of the text tool and card guides)
