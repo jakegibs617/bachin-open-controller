@@ -32,6 +32,8 @@ export interface SavedArtworkMetadata {
     drawingSpeed: number;
     penSpeed: number;
   };
+  /** Text tool settings; checked with parseTextSettings when a plan is opened. */
+  text?: unknown;
 }
 
 export interface SavedCanvasObject {

@@ -15,11 +15,12 @@
  * - Error logging and recovery
  */
 
-import { app, BrowserWindow, ipcMain, powerSaveBlocker } from 'electron';
+import { app, BrowserWindow, ipcMain, powerSaveBlocker, shell } from 'electron';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { GRBLController, listSerialPorts } from '../src/core/serial-grbl';
 import { validateGCodeJob, generateSpeedTestGCode } from '../src/core/gcode';
+import { readFontFolder } from '../src/core/fontFolder';
 import { safeProjectFileName } from '../src/core/projectFiles';
 import { isRecord } from '../src/core/typeGuards';
 import ta4Profile from '../profiles/ta4.json';
@@ -455,6 +456,17 @@ ipcMain.handle('project:save', async (_event, projectData: unknown, requestedPat
     return { ...project, filePath };
   });
 });
+
+// Text tool fonts. The folder is fixed here; neither handler takes a path from the renderer.
+const fontFolderPath = () => path.join(app.getPath('userData'), 'fonts');
+
+ipcMain.handle('fonts:list', async () => runSerialAction(() => readFontFolder(fontFolderPath())));
+
+ipcMain.handle('fonts:openFolder', async () => runSerialAction(async () => {
+  await fs.mkdir(fontFolderPath(), { recursive: true });
+  const problem = await shell.openPath(fontFolderPath());
+  if (problem) throw new Error(problem);
+}));
 
 // Phase 4: IPC Handlers for machine profiles
 ipcMain.handle('machine:listProfiles', async (_event) => {

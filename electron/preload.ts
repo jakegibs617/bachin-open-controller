@@ -39,6 +39,12 @@ contextBridge.exposeInMainWorld('api', {
     save: (projectData: any, filePath?: string) => ipcRenderer.invoke('project:save', projectData, filePath)
   },
 
+  // Text tool fonts
+  fonts: {
+    list: () => ipcRenderer.invoke('fonts:list'),
+    openFolder: () => ipcRenderer.invoke('fonts:openFolder')
+  },
+
   // Phase 4: Machine profiles
   machine: {
     listProfiles: () => ipcRenderer.invoke('machine:listProfiles'),
